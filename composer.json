@@ -1,0 +1,16 @@
+{
+    "name": "sysantonio/slotproof",
+    "description": "Find available times and reserve capacity-one resources with PostgreSQL exclusion constraints.",
+    "type": "library",
+    "keywords": ["booking", "scheduling", "availability", "postgresql", "idempotency"],
+    "require": {
+        "php": "^8.3",
+        "ext-pdo": "*",
+        "ext-pdo_pgsql": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "SlotProof\\": "src/"
+        }
+    }
+}

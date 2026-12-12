@@ -1,12 +1,42 @@
 # SlotProof
 
-**Eight PHP processes try to book the same room for the same hour. Exactly one should succeed.** What happens when the winning client loses its response, retries the request or cancels later?
+**Find free times, book a resource and handle retries without double-booking.** SlotProof is a PHP library for applications that schedule rooms, workshop bays or individual appointments. PostgreSQL enforces the no-overlap rule even when different services write to the same database.
 
-SlotProof is a small reservation engine for PHP 8.3 and PostgreSQL 16. It lets you reproduce each case with live database connections, including a direct SQL write that bypasses the application.
+## Add it to a PHP application
 
-## Run the race
+Requires PHP 8.3+, PDO with `pdo_pgsql` and PostgreSQL 16+ with `btree_gist`. Install directly from this repository and commit your Composer lock file.
 
-Run these commands with Docker Compose v2.
+```sh
+composer config repositories.slotproof vcs https://github.com/sysantonio/slotproof.git
+composer require sysantonio/slotproof:dev-main
+```
+
+Apply the [schema](schema.sql) once. The [integration guide](docs/integration.md) includes a Laravel migration, an HTTP handler and the distinction between a retry and a new request.
+
+```php
+use SlotProof\SlotProof;
+
+require 'vendor/autoload.php';
+
+$slots = new SlotProof($pdo);
+$zone = new DateTimeZone('Europe/Madrid');
+$open = new DateTimeImmutable('2030-06-03 09:00', $zone);
+$close = new DateTimeImmutable('2030-06-03 13:00', $zone);
+
+// A 45-minute service can start every 15 minutes.
+$times = $slots->availability('shop-a', 'lift-2', $open, $close, 45, 15);
+
+if ($times) {
+    $visit = $times[0];
+    $state = $slots->reserve('shop-a', 'request-42', 'lift-2', $visit['start'], $visit['end']);
+}
+```
+
+Availability is a snapshot. Only a `booked` result confirms a slot. Reuse the same key if the response is lost. A new choice needs a new key. To release the interval, call `$slots->cancel('shop-a', 'request-42')`.
+
+## Verify concurrent writes
+
+Eight PHP processes compete for one room using separate PostgreSQL connections. Run the integration suite with Docker Compose v2.
 
 ```sh
 git clone https://github.com/sysantonio/slotproof.git
@@ -42,25 +72,8 @@ EXCLUDE USING gist (
 
 The [PHP transaction](src/SlotProof.php) claims an idempotency key first. A savepoint lets it preserve a rejected decision when two bookings overlap. The [design notes](docs/design.md) explain deadlock retries and the semantics of cancellation.
 
-## Use from PHP
+## Boundaries
 
-Apply `schema.sql` once in a dedicated PostgreSQL database with permission to install `btree_gist`. Supply a PDO connection with exception mode enabled.
-
-```php
-use SlotProof\SlotProof;
-
-require 'src/SlotProof.php';
-
-$slots = new SlotProof($pdo);
-$from = new DateTimeImmutable('2030-06-01T10:00:00Z');
-$to = $from->modify('+1 hour');
-
-$slots->reserve('shop-a', 'req-1', 'lift-2', $from, $to); // booked
-$slots->reserve('shop-a', 'req-2', 'lift-2', $from, $to); // unavailable
-$slots->cancel('shop-a', 'req-1');
-$slots->reserve('shop-a', 'req-1', 'lift-2', $from, $to); // cancelled
-```
-
-The model assumes capacity one per resource. Authentication, tenant authorization, calendar rules and retention of request keys are application decisions. Use the race harness only with a disposable test database.
+The model assumes capacity one per resource. Authentication, tenant authorization, calendar rules and retention of request keys are application decisions. Searches support up to 31 elapsed days and 2,048 candidate times. Use the race harness only with a disposable test database.
 
 [Integration tests](tests/run.php) · [Demo](demo.php) · [CI results](https://github.com/sysantonio/slotproof/actions)

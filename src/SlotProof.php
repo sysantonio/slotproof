@@ -10,10 +10,10 @@ use InvalidArgumentException;
 use LogicException;
 use PDO;
 use PDOException;
-use RuntimeException;
 use Throwable;
 
-final class KeyConflict extends RuntimeException {}
+// Also support loading the library directly without Composer.
+require_once __DIR__ . '/KeyConflict.php';
 
 final class SlotProof
 {
@@ -22,6 +22,75 @@ final class SlotProof
         if ($db->getAttribute(PDO::ATTR_ERRMODE) !== PDO::ERRMODE_EXCEPTION) {
             throw new InvalidArgumentException('PDO exception mode is required');
         }
+    }
+
+    /**
+     * Return free half-open intervals in the start timezone, ordered by instant.
+     * Results are advisory. Only reserve() can allocate a candidate.
+     *
+     * @return list<array{start: DateTimeImmutable, end: DateTimeImmutable}>
+     */
+    public function availability(
+        string $tenant,
+        string $resource,
+        DateTimeImmutable $start,
+        DateTimeImmutable $end,
+        int $durationMinutes,
+        ?int $stepMinutes = null,
+    ): array {
+        self::checkIds($tenant, $resource);
+        $stepMinutes ??= $durationMinutes;
+        if (min($durationMinutes, $stepMinutes) < 1 || max($durationMinutes, $stepMinutes) > 1440) {
+            throw new InvalidArgumentException('Duration and step must be between 1 and 1440 minutes');
+        }
+
+        // Use elapsed minutes across daylight-saving transitions.
+        $utc = new DateTimeZone('UTC');
+        $origin = $start->setTimezone($utc);
+        $limit = $end->setTimezone($utc);
+        if ($origin >= $limit || $limit > $origin->modify('+31 days')) {
+            throw new InvalidArgumentException('Expected a positive window of at most 31 days');
+        }
+        $firstEnd = $origin->modify("+$durationMinutes minutes");
+        if ($firstEnd > $limit) {
+            return [];
+        }
+        $maxOffset = 2048 * $stepMinutes;
+        if ($firstEnd->modify("+$maxOffset minutes") <= $limit) {
+            throw new InvalidArgumentException('Narrow the window to at most 2048 candidates');
+        }
+
+        // Fetch grid positions to avoid relying on the connection's date format.
+        $query = $this->db->prepare(<<<'SQL'
+            SELECT position_id - 1
+            FROM generate_series(
+                CAST(? AS timestamptz), CAST(? AS timestamptz),
+                make_interval(mins => CAST(? AS integer))
+            ) WITH ORDINALITY AS grid(slot_start, position_id)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM slotproof_reservations
+                WHERE tenant = ? AND resource = ? AND state = 'booked'
+                  AND tstzrange(starts_at, ends_at, '[)') &&
+                      tstzrange(slot_start, slot_start + make_interval(mins => CAST(? AS integer)), '[)')
+            )
+            ORDER BY position_id
+            SQL);
+        $query->execute([
+            $origin->format('Y-m-d H:i:s.uP'),
+            $limit->modify("-$durationMinutes minutes")->format('Y-m-d H:i:s.uP'),
+            $stepMinutes, $tenant, $resource, $durationMinutes,
+        ]);
+
+        $zone = $start->getTimezone();
+        $slots = [];
+        while (($position = $query->fetchColumn()) !== false) {
+            $offset = (int) $position * $stepMinutes;
+            $slots[] = [
+                'start' => $origin->modify("+$offset minutes")->setTimezone($zone),
+                'end' => $firstEnd->modify("+$offset minutes")->setTimezone($zone),
+            ];
+        }
+        return $slots;
     }
 
     /** @return 'booked'|'unavailable'|'cancelled' */
@@ -133,8 +202,8 @@ final class SlotProof
     private static function checkIds(string ...$ids): void
     {
         foreach ($ids as $id) {
-            if (trim($id) === '' || str_contains($id, "\0")) {
-                throw new InvalidArgumentException('IDs must be nonblank and contain no null bytes');
+            if (trim($id) === '' || preg_match('/\A[^\x00]{1,128}\z/u', $id) !== 1) {
+                throw new InvalidArgumentException('Expected a nonblank UTF-8 ID of at most 128 characters');
             }
         }
     }

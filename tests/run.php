@@ -93,3 +93,79 @@ expect(array_fill(0, 8, 'booked'), race($db, "$tenant-c", $same), 'eight retries
 $count = $db->prepare('SELECT count(*) FROM slotproof_reservations WHERE tenant = ?');
 $count->execute(["$tenant-c"]);
 expect(1, (int) $count->fetchColumn(), 'eight retries persist one decision');
+
+// Search a three-hour opening window around an existing one-hour booking.
+$org = "$tenant-grid";
+$open = $start->modify('-1 hour');
+$close = $end->modify('+1 hour');
+$search = fn (string $owner, string $room) => $slots->availability($owner, $room, $open, $close, 60, 30);
+$times = fn (array $items) => array_map(fn ($item) => $item['start']->format('H:i'), $items);
+
+$before = $search($org, 'lift');
+expect(['09:00', '09:30', '10:00', '10:30', '11:00'], $times($before), 'step can be shorter than duration');
+expect('booked', $slots->reserve($org, 'visit', 'lift', $start, $end), 'book one search result');
+$free = $search($org, 'lift');
+expect(['09:00', '11:00'], $times($free), 'both adjacent slots survive, partial overlaps disappear');
+expect('12:00', $free[1]['end']->format('H:i'), 'last interval may end exactly at closing time');
+expect(5, count($search("$org-b", 'lift')), 'search is scoped to a tenant');
+expect(5, count($search($org, 'bay')), 'search is scoped to a resource');
+expect(
+    'unavailable',
+    $slots->reserve($org, 'stale', 'lift', $before[2]['start'], $before[2]['end']),
+    'a stale search result cannot bypass the database constraint',
+);
+$slots->cancel($org, 'visit');
+expect(5, count($search($org, 'lift')), 'cancelling releases availability despite the rejected attempt');
+expect([], $slots->availability($org, 'lift', $start, $end, 61), 'no partial slot beyond closing time');
+expect(
+    ['10:00'],
+    $times($slots->availability($org, 'lift', $start, $end->modify('-1 microsecond'), 30)),
+    'default step equals duration and closing precision is respected',
+);
+
+$madrid = new DateTimeZone('Europe/Madrid');
+$dst = $slots->availability(
+    $org, 'lift',
+    new DateTimeImmutable('2024-03-31 01:30', $madrid),
+    new DateTimeImmutable('2024-03-31T02:00:00Z'),
+    30,
+);
+expect(['01:30', '03:00', '03:30'], $times($dst), 'elapsed slots skip the missing local hour');
+expect('03:00+02:00', $dst[0]['end']->format('H:iP'), 'returned end carries the new UTC offset');
+
+foreach ([
+    'empty window' => [$start, 30, 30],
+    'inverted window' => [$open, 30, 30],
+    'window over 31 days' => [$start->modify('+32 days'), 60, 60],
+    'excessive grid' => [$start->modify('+2049 minutes'), 1, 1],
+    'zero duration' => [$end, 0, 30],
+    'negative step' => [$end, 30, -1],
+    'excessive duration' => [$end, 1441, 30],
+    'excessive step' => [$end, 30, 1441],
+] as $name => [$limit, $duration, $step]) {
+    try {
+        $slots->availability($org, 'lift', $start, $limit, $duration, $step);
+        throw new RuntimeException("Expected validation failure for $name");
+    } catch (InvalidArgumentException) {
+        echo "ok  rejected $name\n";
+    }
+}
+
+$autumn = $slots->availability(
+    $org, 'lift',
+    (new DateTimeImmutable('2024-10-27T00:00:00Z'))->setTimezone($madrid),
+    new DateTimeImmutable('2024-10-27T02:00:00Z'),
+    60,
+);
+expect(
+    ['02:00+02:00', '02:00+01:00'],
+    array_map(fn ($slot) => $slot['start']->format('H:iP'), $autumn),
+    'the two occurrences of the repeated hour remain distinguishable',
+);
+
+try {
+    $slots->availability($org, str_repeat('x', 129), $start, $end, 30);
+    throw new RuntimeException('Expected an invalid resource');
+} catch (InvalidArgumentException) {
+    echo "ok  rejected oversized resource ID\n";
+}
