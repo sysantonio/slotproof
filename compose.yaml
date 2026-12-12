@@ -1,0 +1,26 @@
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_DB: slotproof
+      POSTGRES_PASSWORD: local-demo
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/10-slotproof.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "slotproof"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  check:
+    build: .
+    network_mode: service:db
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: 127.0.0.1
+      PGDATABASE: slotproof
+      PGUSER: postgres
+      PGPASSWORD: local-demo

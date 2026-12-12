@@ -1,0 +1,95 @@
+<?php
+
+declare(strict_types=1);
+
+use SlotProof\KeyConflict;
+use SlotProof\SlotProof;
+
+require __DIR__ . '/../examples/race.php';
+
+function expect(mixed $expected, mixed $actual, string $case): void
+{
+    if ($expected !== $actual) {
+        throw new RuntimeException(
+            "$case expected " . var_export($expected, true) . ', got ' . var_export($actual, true)
+        );
+    }
+    echo "ok  $case\n";
+}
+
+$db = connectLocal();
+$slots = new SlotProof($db);
+$tenant = 'test-' . bin2hex(random_bytes(8));
+$start = new DateTimeImmutable(START);
+$end = new DateTimeImmutable(END);
+$reserve = fn (string $key) => $slots->reserve($tenant, $key, 'room-2', $start, $end);
+
+$keys = array_map(fn ($i) => "key-$i", range(1, 8));
+$results = race($db, $tenant, $keys);
+$counts = array_count_values($results);
+expect(1, $counts['booked'] ?? 0, 'eight concurrent requests produce one winner');
+expect(7, $counts['unavailable'] ?? 0, 'all other contenders record an unavailable slot');
+$winner = $keys[array_search('booked', $results, true)];
+$loser = $keys[array_search('unavailable', $results, true)];
+
+expect('booked', $reserve($winner), 'replay returns the original allocation');
+$offset = new DateTimeZone('+02:00');
+expect(
+    'booked',
+    $slots->reserve($tenant, $winner, 'room-2', $start->setTimezone($offset), $end),
+    'matching instants with different UTC offsets are equivalent',
+);
+
+try {
+    $slots->reserve($tenant, $winner, 'room-3', $start, $end);
+    throw new RuntimeException('Expected a payload conflict');
+} catch (KeyConflict) {
+    echo "ok  changed resource under the same key is rejected\n";
+}
+
+try {
+    $slots->reserve($tenant, 'zero', 'room-2', $start, $start);
+    throw new RuntimeException('Expected an invalid interval');
+} catch (InvalidArgumentException) {
+    echo "ok  zero length intervals are rejected\n";
+}
+
+expect(
+    'unavailable',
+    $slots->reserve($tenant, 'edge', 'room-2', $end->modify('-1 microsecond'), $end->modify('+1 hour')),
+    'one microsecond of overlap conflicts',
+);
+expect(
+    'booked',
+    $slots->reserve($tenant, 'adjacent', 'room-2', $end, $end->modify('+1 hour')),
+    'touching half-open intervals are allowed',
+);
+expect('booked', $slots->reserve($tenant, 'parallel', 'room-3', $start, $end), 'separate room');
+expect('booked', $slots->reserve("$tenant-b", $winner, 'room-2', $start, $end), 'separate tenant');
+
+// Bypass the library entirely. The database must still reject overlap.
+try {
+    $stmt = $db->prepare(<<<'SQL'
+        INSERT INTO slotproof_reservations
+            (tenant, request_key, resource, starts_at, ends_at, state)
+        VALUES (?, 'direct', 'room-2', ?, ?, 'booked')
+        SQL);
+    $stmt->execute([$tenant, START, END]);
+    throw new RuntimeException('Direct insert bypassed the database invariant');
+} catch (PDOException $error) {
+    expect('23P01', $error->getCode(), 'raw SQL cannot double-book the room');
+}
+
+expect(false, $slots->cancel($tenant, $loser), 'a rejected request cannot release a slot');
+expect(true, $slots->cancel($tenant, $winner), 'cancellation succeeds');
+expect(true, $slots->cancel($tenant, $winner), 'repeated cancellation succeeds');
+expect('cancelled', $reserve($winner), 'cancelled key stays cancelled');
+expect('unavailable', $reserve($loser), 'old rejection stays rejected after vacancy');
+expect('booked', $reserve('replacement'), 'fresh key can acquire the vacancy');
+expect('booked', $slots->reserve("$tenant-b", $winner, 'room-2', $start, $end), 'other tenant unchanged');
+
+$same = array_fill(0, 8, 'same-key');
+expect(array_fill(0, 8, 'booked'), race($db, "$tenant-c", $same), 'eight retries agree');
+$count = $db->prepare('SELECT count(*) FROM slotproof_reservations WHERE tenant = ?');
+$count->execute(["$tenant-c"]);
+expect(1, (int) $count->fetchColumn(), 'eight retries persist one decision');
