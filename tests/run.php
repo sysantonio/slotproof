@@ -169,3 +169,71 @@ try {
 } catch (InvalidArgumentException) {
     echo "ok  rejected oversized resource ID\n";
 }
+
+// Multi-tenant and multi-resource repeated concurrent stress: 3 tenants x 2 resources x 4 concurrent writers each.
+$multiBase = 'multi-' . bin2hex(random_bytes(6));
+$multiSpecs = [];
+foreach (["$multiBase-t1", "$multiBase-t2", "$multiBase-t3"] as $mt) {
+    foreach (['room-a', 'room-b'] as $mr) {
+        $multiSpecs[] = [$mt, $mr];
+    }
+}
+$gate = tempnam(sys_get_temp_dir(), 'slotproof-multi-');
+if ($gate === false) {
+    throw new RuntimeException('Could not create multi-tenant sync file');
+}
+try {
+    $procs = [];
+    foreach ($multiSpecs as $idx => [$mt, $mr]) {
+        for ($w = 1; $w <= 4; $w++) {
+            $script = sprintf(
+                'require %s; $db = connectLocal(); $s = new SlotProof\SlotProof($db); '
+                . 'while (!is_file(%s) || (clearstatcache(true, %s) || true) && filesize(%s) === 0) { usleep(1000); } '
+                . 'echo $s->reserve(%s, %s, %s, new DateTimeImmutable(START), new DateTimeImmutable(END));',
+                var_export(__DIR__ . '/../examples/race.php', true),
+                var_export($gate, true),
+                var_export($gate, true),
+                var_export($gate, true),
+                var_export($mt, true),
+                var_export("req-$idx-$w", true),
+                var_export($mr, true),
+            );
+            $p = proc_open([PHP_BINARY, '-r', $script], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            if (!is_resource($p)) {
+                throw new RuntimeException('Could not spawn multi-tenant worker');
+            }
+            fclose($pipes[0]);
+            $procs[] = [$mt, $mr, $p, $pipes[1], $pipes[2]];
+        }
+    }
+    file_put_contents($gate, 'go');
+    $grouped = [];
+    foreach ($procs as [$mt, $mr, $p, $out, $err]) {
+        $stdout = trim((string) stream_get_contents($out));
+        $stderr = trim((string) stream_get_contents($err));
+        fclose($out);
+        fclose($err);
+        $code = proc_close($p);
+        if ($code !== 0 || !in_array($stdout, ['booked', 'unavailable'], true)) {
+            throw new RuntimeException("Multi-tenant worker failed ($mt/$mr, exit $code): $stderr");
+        }
+        $grouped["$mt|$mr"][] = $stdout;
+    }
+    foreach ($grouped as $pair => $outcomes) {
+        $c = array_count_values($outcomes);
+        expect(1, $c['booked'] ?? 0, "multi-tenant/resource $pair has exactly one winner");
+        expect(3, $c['unavailable'] ?? 0, "multi-tenant/resource $pair rejects remaining contenders");
+    }
+    $overlapCheck = $db->prepare(<<<'SQL'
+        SELECT count(*) FROM slotproof_reservations a
+        JOIN slotproof_reservations b
+          ON a.tenant = b.tenant AND a.resource = b.resource AND a.request_key < b.request_key
+         AND a.state = 'booked' AND b.state = 'booked'
+         AND tstzrange(a.starts_at, a.ends_at, '[)') && tstzrange(b.starts_at, b.ends_at, '[)')
+        WHERE a.tenant LIKE ?
+        SQL);
+    $overlapCheck->execute(["$multiBase-%"]);
+    expect(0, (int) $overlapCheck->fetchColumn(), 'multi-tenant/resource concurrent stress leaves zero overlaps');
+} finally {
+    @unlink($gate);
+}
