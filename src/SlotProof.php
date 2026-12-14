@@ -125,14 +125,15 @@ final class SlotProof
                 if ($this->db->inTransaction()) {
                     $this->db->rollBack();
                 }
-                // Concurrent GiST checks can deadlock. Replay only aborted transactions.
+                // Concurrent GiST checks or lock waits can abort a transaction.
+                // Replay only aborted transactions with bounded full-jitter backoff.
                 if (
-                    $attempt >= 8 || !($error instanceof PDOException)
-                    || !in_array($error->getCode(), ['40P01', '40001'], true)
+                    $attempt >= 5 || !($error instanceof PDOException)
+                    || !in_array($error->getCode(), ['40P01', '40001', '55P03'], true)
                 ) {
                     throw $error;
                 }
-                usleep(random_int(5000, 15000) * $attempt);
+                usleep(random_int(1000, min(50000, 2000 * (1 << ($attempt - 1)))));
             }
         }
     }
@@ -169,10 +170,12 @@ final class SlotProof
             return $state;
         }
 
-        // Serialize allocation per (tenant, resource) so concurrent GiST checks never deadlock.
+        // Serialize allocation per (tenant, resource) with a bounded lock_timeout and 64-bit key
+        // so concurrent GiST checks do not deadlock or wait indefinitely.
         // The EXCLUDE USING gist constraint still enforces zero-overlap at the database level.
-        $lock = $this->db->prepare('SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))');
-        $lock->execute([$tenant, $resource]);
+        $this->db->exec("SET LOCAL lock_timeout = '2s'");
+        $lock = $this->db->prepare("SELECT pg_advisory_xact_lock(hashtextextended('slotproof:' || length(?::text) || ':' || ?::text || ':' || ?::text, 0))");
+        $lock->execute([$tenant, $tenant, $resource]);
 
         // Only the transition to booked participates in the exclusion constraint.
         $this->db->exec('SAVEPOINT allocate_slot');
